@@ -1,6 +1,9 @@
 # frozen_string_literal: true
 
 require 'rspec/core/sandbox'
+require 'drb/drb'
+require 'fileutils'
+require 'flatware/serialized_exception'
 
 module Flatware
   module RSpec
@@ -85,24 +88,97 @@ module Flatware
       end
 
       def within_forked_process
-        reader, writer = IO.pipe(binmode: true)
+        # Generate unique endpoint for temporary DRb server
+        socket_file = "/tmp/flatware-example-builder-#{Process.pid}-#{Time.now.to_f}.sock"
+        endpoint = "drbunix:#{socket_file}"
 
-        fork do
-          reader.close
-          $stdout = File.new(File::NULL, 'w')
+        # Container to store result from child process
+        result_container = { data: nil, error: nil, completed: false }
 
-          writer.write Marshal.dump(yield)
+        # Ensure any existing DRb thread is running
+        DRb.start_service unless DRb.thread
+
+        # Start temporary DRb server in parent
+        server = DRb::DRbServer.new(endpoint, result_container, verbose: Flatware.verbose?)
+
+        begin
+          pid = fork do
+            $stdout = File.new(File::NULL, 'w')
+
+            # Start DRb in child process
+            DRb.start_service
+
+            # Connect to parent's temporary DRb server
+            retrying_drb_connection(times: 10, wait: 0.1) do
+              remote_container = DRbObject.new_with_uri(endpoint)
+
+              begin
+                # Execute block and store result
+                data = yield
+                remote_container[:data] = data
+                remote_container[:completed] = true
+              rescue StandardError => e
+                remote_container[:error] = Flatware::SerializedException.from(e)
+                remote_container[:completed] = true
+              end
+            end
+
+            # Ensure child exits cleanly
+            exit(0)
+          end
+
+          # Wait for child to complete with timeout
+          timeout_seconds = 30
+          start_time = Time.now
+
+          while !result_container[:completed] && (Time.now - start_time) < timeout_seconds
+            sleep 0.05
+            # Check if child process is still alive
+            break unless Process.waitpid(pid, Process::WNOHANG).nil?
+          end
+
+          # Ensure child process has exited
+          begin
+            Process.waitpid(pid)
+          rescue StandardError
+            nil
+          end
+
+          # Handle results
+          if result_container[:error]
+            # Re-raise the exception from the child process
+            error = result_container[:error]
+            raise "#{error.class}: #{error.message}"
+          end
+          raise 'Child process failed to return result' unless result_container[:completed]
+
+          result_container[:data]
+        ensure
+          # Stop the temporary DRb server
+          server&.stop_service
+          # Clean up socket file
+          FileUtils.rm_f(socket_file)
         end
+      end
 
-        writer.close
-        Marshal.load(reader.gets(nil)) # rubocop:disable Security/MarshalLoad
+      def retrying_drb_connection(times:, wait:)
+        tries = 0
+        begin
+          yield
+        rescue DRb::DRbConnError
+          raise if (tries += 1) >= times
+
+          sleep wait
+          retry
+        end
       end
 
       def load_examples_to_run(configuration)
         configuration.load_spec_files
 
-        # If there's an error loading spec files, exit immediately.
-        exit(configuration.failure_exit_code) if ::RSpec.world.wants_to_quit
+        # If there's an error loading spec files, raise an error instead of exiting.
+        # The error will be captured by within_forked_process and properly handled.
+        raise 'RSpec configuration failed to load spec files' if ::RSpec.world.wants_to_quit
 
         ::RSpec.world.ordered_example_groups.flat_map(&:descendants).flat_map(&:filtered_examples).map(&:id)
       end
