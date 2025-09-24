@@ -120,6 +120,11 @@ module Flatware
               rescue StandardError => e
                 remote_container[:error] = Flatware::SerializedException.from(e)
                 remote_container[:completed] = true
+              ensure
+                # Explicitly stop DRb service in child to close connection cleanly
+                DRb.stop_service
+                # Small delay to ensure the DRb thread finishes sending data
+                sleep 0.05
               end
             end
 
@@ -142,6 +147,14 @@ module Flatware
             Process.waitpid(pid)
           rescue StandardError
             nil
+          end
+
+          # Give DRb server thread time to finish processing any remaining operations
+          # This prevents "connection closed" errors in CI environments
+          if result_container[:completed]
+            sleep 0.1
+            # Allow the DRb server thread to complete its work
+            Thread.pass
           end
 
           # Handle results
